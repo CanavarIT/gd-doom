@@ -43,12 +43,12 @@ extern "C" {
 }
 
 // ---------- экран ----------
-struct Button { const char* text; unsigned char key; CCRect rect; int touches = 0; };
+struct PadButton { const char* text; unsigned char key; CCRect rect; int touches = 0; };
 
 class DoomLayer : public CCLayerColor {
     CCTexture2D* m_tex = nullptr;
     std::vector<uint32_t> m_pixels;
-    std::vector<Button> m_buttons;
+    std::vector<PadButton> m_buttons;
     std::map<int, int> m_touches; // id касания -> кнопка
     int m_weapon = 1;
 
@@ -212,12 +212,13 @@ public:
             return;
         }
         if (!s_started) {
-            auto wad = Mod::get()->getResourcesDir() / "doom1.wad";
-            if (!std::filesystem::exists(wad)) {
+            auto found = CCFileUtils::get()->fullPathForFilename("dev.gddoom/doom1.wad", false);
+            static std::string path = found.c_str();
+            if (auto f = std::fopen(path.c_str(), "rb")) std::fclose(f);
+            else {
                 FLAlertLayer::create("Doom", "Нет doom1.wad в ресурсах мода", "OK")->show();
                 return;
             }
-            static std::string path = geode::utils::string::pathToString(wad);
             static char a0[] = "doom", a1[] = "-iwad";
             static char* argv[] = {a0, a1, path.data(), nullptr};
             if (setjmp(s_exitJump) != 0) return;
