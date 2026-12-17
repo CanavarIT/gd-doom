@@ -3,10 +3,15 @@
 #include <chrono>
 #include <csetjmp>
 #include <deque>
+#include <set>
+#include <cstdio>
+#include "music.hpp"
 
 extern "C" {
 #include <doomgeneric.h>
 #include <doomkeys.h>
+    void gddoom_turn(int dx);
+    int gddoom_in_menu(void);
 }
 
 using namespace geode::prelude;
@@ -50,6 +55,11 @@ class DoomLayer : public CCLayerColor {
     std::vector<uint32_t> m_pixels;
     std::vector<PadButton> m_buttons;
     std::map<int, int> m_touches; // id касания -> кнопка
+    CCDrawNode* m_stick = nullptr;
+    int m_stickId = -1;
+    CCPoint m_stickBase;
+    std::set<unsigned char> m_stickKeys;
+    float m_turn = 0;
     int m_weapon = 1;
 
     bool init() override {
@@ -80,12 +90,6 @@ class DoomLayer : public CCLayerColor {
             label->setPosition({x, y});
             this->addChild(label);
         };
-        add("UP", KEY_UPARROW, 80, 130);
-        add("DOWN", KEY_DOWNARROW, 80, 34);
-        add("<", KEY_LEFTARROW, 32, 82);
-        add(">", KEY_RIGHTARROW, 128, 82);
-        add("SL", KEY_STRAFE_L, 32, 150);
-        add("SR", KEY_STRAFE_R, 128, 150);
         add("FIRE", KEY_FIRE, W - 45, 80);
         add("USE", KEY_USE, W - 100, 40);
         add("WPN", 0, W - 45, 140);
@@ -93,6 +97,11 @@ class DoomLayer : public CCLayerColor {
         add("MENU", KEY_ESCAPE, W - 45, H - 30);
         add("Y", 'y', W - 45, H - 85);
         add("X", 1, 30, H - 30); // закрыть
+
+        m_stick = CCDrawNode::create();
+        this->addChild(m_stick, 5);
+        drawStick({90, 90}, {90, 90});
+        musicSetActive(true);
 
         this->setKeypadEnabled(true);
         this->setKeyboardEnabled(true);
@@ -105,6 +114,8 @@ class DoomLayer : public CCLayerColor {
         CCTouchDispatcher::get()->removeDelegate(this);
         for (auto [id, i] : m_touches) release(i);
         m_touches.clear();
+        endStick();
+        musicSetActive(false);
         CCLayerColor::onExit();
     }
 
@@ -114,6 +125,7 @@ class DoomLayer : public CCLayerColor {
         uint32_t now = DG_GetTicksMs();
         if (now - last < 28) return; // ~35 тиков в секунду
         last = now;
+        if (int dx = (int)m_turn) { gddoom_turn(dx); m_turn -= dx; }
         if (setjmp(s_exitJump) == 0) doomgeneric_Tick();
         else return;
 
@@ -148,26 +160,65 @@ class DoomLayer : public CCLayerColor {
         auto& b = m_buttons[i];
         if (--b.touches == 0 && b.key > 1) pushKey(false, b.key);
     }
+    // ----- стик -----
+    void drawStick(CCPoint base, CCPoint knob) {
+        m_stick->clear();
+        m_stick->drawDot(base, 50, {1, 1, 1, .15f});
+        m_stick->drawDot(knob, 22, {1, 1, 1, .4f});
+    }
+    void setStickKeys(std::set<unsigned char> keys) {
+        for (auto k : m_stickKeys) if (!keys.count(k)) pushKey(false, k);
+        for (auto k : keys) if (!m_stickKeys.count(k)) pushKey(true, k);
+        m_stickKeys = std::move(keys);
+    }
+    void moveStick(CCPoint p) {
+        float dx = p.x - m_stickBase.x, dy = p.y - m_stickBase.y;
+        float len = std::sqrt(dx * dx + dy * dy);
+        if (len > 50) { dx *= 50 / len; dy *= 50 / len; }
+        drawStick(m_stickBase, {m_stickBase.x + dx, m_stickBase.y + dy});
+        bool menu = gddoom_in_menu();
+        std::set<unsigned char> keys;
+        if (dy > 18) keys.insert(KEY_UPARROW);
+        if (dy < -18) keys.insert(KEY_DOWNARROW);
+        if (dx > 18) keys.insert(menu ? KEY_RIGHTARROW : KEY_STRAFE_R);
+        if (dx < -18) keys.insert(menu ? KEY_LEFTARROW : KEY_STRAFE_L);
+        if (!menu && len > 46) keys.insert(KEY_RSHIFT); // бег
+        setStickKeys(std::move(keys));
+    }
+    void endStick() {
+        if (m_stickId < 0) return;
+        m_stickId = -1;
+        setStickKeys({});
+        drawStick({90, 90}, {90, 90});
+    }
+
     bool ccTouchBegan(CCTouch* t, CCEvent*) override {
-        int i = hit(t->getLocation());
-        m_touches[t->getID()] = i;
-        press(i);
+        auto p = t->getLocation();
+        int i = hit(p);
+        if (i < 0 && m_stickId < 0 && p.x < CCDirector::get()->getWinSize().width * .4f) {
+            m_stickId = t->getID();
+            m_stickBase = p;
+            moveStick(p);
+        } else {
+            m_touches[t->getID()] = i;
+            press(i);
+        }
         return true; // не пропускать касания в меню GD
     }
     void ccTouchMoved(CCTouch* t, CCEvent*) override {
-        int i = hit(t->getLocation()), old = m_touches[t->getID()];
-        if (i == old) return;
-        release(old);
-        press(i);
-        m_touches[t->getID()] = i;
+        if (t->getID() == m_stickId) return moveStick(t->getLocation());
+        // свайп поворачивает, даже если палец начал на FIRE
+        m_turn += (t->getLocation().x - t->getPreviousLocation().x) * 14.f;
     }
     void ccTouchEnded(CCTouch* t, CCEvent*) override {
+        if (t->getID() == m_stickId) return endStick();
         int i = m_touches[t->getID()];
         m_touches.erase(t->getID());
         release(i);
         if (i >= 0 && m_buttons[i].key == 1) this->removeFromParent();
     }
-    void ccTouchCancelled(CCTouch* t, CCEvent* e) override {
+    void ccTouchCancelled(CCTouch* t, CCEvent*) override {
+        if (t->getID() == m_stickId) return endStick();
         release(m_touches[t->getID()]);
         m_touches.erase(t->getID());
     }
