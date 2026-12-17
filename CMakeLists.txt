@@ -19,7 +19,8 @@ add_library(doomcore STATIC ${DOOM_SRC} src/bridge.c)
 target_include_directories(doomcore PRIVATE ${doomgeneric_SOURCE_DIR}/doomgeneric)
 # музыку из s_sound.c отправляем в наш синтезатор
 set(MUSIC_HOOKS "")
-foreach(f RegisterSong UnRegisterSong PlaySong StopSong PauseSong ResumeSong SetMusicVolume)
+foreach(f RegisterSong UnRegisterSong PlaySong StopSong PauseSong ResumeSong SetMusicVolume
+        GetSfxLumpNum StartSound UpdateSoundParams StopSound SoundIsPlaying)
     list(APPEND MUSIC_HOOKS I_${f}=gd_${f})
 endforeach()
 set_source_files_properties(${doomgeneric_SOURCE_DIR}/doomgeneric/s_sound.c

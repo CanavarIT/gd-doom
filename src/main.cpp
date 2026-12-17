@@ -5,6 +5,7 @@
 #include <deque>
 #include <set>
 #include <cstdio>
+#include <cmath>
 #include "music.hpp"
 
 extern "C" {
@@ -12,6 +13,10 @@ extern "C" {
 #include <doomkeys.h>
     void gddoom_turn(int dx);
     int gddoom_in_menu(void);
+    void gddoom_set_save_dir(const char* dir);
+    int gddoom_save(void);
+    int gddoom_load(void);
+    int gddoom_weapon_key(int dir);
 }
 
 using namespace geode::prelude;
@@ -60,7 +65,7 @@ class DoomLayer : public CCLayerColor {
     CCPoint m_stickBase;
     std::set<unsigned char> m_stickKeys;
     float m_turn = 0;
-    int m_weapon = 1;
+    int m_weaponKey = 0, m_weaponHold = 0;
 
     bool init() override {
         if (!CCLayerColor::initWithColor({0, 0, 0, 255})) return false;
@@ -92,13 +97,26 @@ class DoomLayer : public CCLayerColor {
         };
         add("FIRE", KEY_FIRE, W - 45, 80);
         add("USE", KEY_USE, W - 100, 40);
-        add("WPN", 0, W - 45, 140);
+        auto arrow = [&](unsigned char code, float x, bool flip) {
+            m_buttons.push_back({"", code, {x - 25, 115, 50, 50}});
+            auto spr = CCSprite::createWithSpriteFrameName("GJ_arrow_01_001.png");
+            spr->setScale(.75f);
+            spr->setFlipX(flip);
+            spr->setOpacity(200);
+            spr->setPosition({x, 140});
+            this->addChild(spr);
+        };
+        arrow(2, W - 100, false); // прошлое оружие
+        arrow(3, W - 40, true);   // следующее
         add("OK", KEY_ENTER, W - 100, H - 30);
         add("MENU", KEY_ESCAPE, W - 45, H - 30);
         add("Y", 'y', W - 45, H - 85);
         add("X", 1, 30, H - 30); // закрыть
+        add("SAVE", 4, 85, H - 30);
+        add("LOAD", 5, 140, H - 30);
 
         m_stick = CCDrawNode::create();
+        m_stick->setBlendFunc({GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA});
         this->addChild(m_stick, 5);
         drawStick({90, 90}, {90, 90});
         musicSetActive(true);
@@ -115,6 +133,8 @@ class DoomLayer : public CCLayerColor {
         for (auto [id, i] : m_touches) release(i);
         m_touches.clear();
         endStick();
+        if (m_weaponHold) pushKey(false, m_weaponKey);
+        m_weaponHold = 0;
         musicSetActive(false);
         CCLayerColor::onExit();
     }
@@ -125,6 +145,7 @@ class DoomLayer : public CCLayerColor {
         uint32_t now = DG_GetTicksMs();
         if (now - last < 28) return; // ~35 тиков в секунду
         last = now;
+        if (m_weaponHold && --m_weaponHold == 0) pushKey(false, m_weaponKey);
         if (int dx = (int)m_turn) { gddoom_turn(dx); m_turn -= dx; }
         if (setjmp(s_exitJump) == 0) doomgeneric_Tick();
         else return;
@@ -149,22 +170,37 @@ class DoomLayer : public CCLayerColor {
         if (i < 0) return;
         auto& b = m_buttons[i];
         if (b.touches++ || b.key == 1) return;
-        if (b.key == 0) { // смена оружия клавишами 1..7
-            m_weapon = m_weapon % 7 + 1;
-            pushKey(true, '0' + m_weapon);
-            pushKey(false, '0' + m_weapon);
+        if (b.key == 2 || b.key == 3) { // смена оружия
+            if (m_weaponHold) return;
+            m_weaponKey = gddoom_weapon_key(b.key == 2 ? -1 : 1);
+            if (!m_weaponKey) return;
+            pushKey(true, m_weaponKey);
+            m_weaponHold = 3; // держим несколько тиков, иначе Doom не заметит
+        } else if (b.key == 4) {
+            if (!gddoom_save()) Notification::create("Сохранить можно только во время игры")->show();
+        } else if (b.key == 5) {
+            if (!gddoom_load()) Notification::create("Сохранения пока нет")->show();
+            else if (gddoom_in_menu()) { pushKey(true, KEY_ESCAPE); pushKey(false, KEY_ESCAPE); }
         } else pushKey(true, b.key);
     }
     void release(int i) {
         if (i < 0) return;
         auto& b = m_buttons[i];
-        if (--b.touches == 0 && b.key > 1) pushKey(false, b.key);
+        if (--b.touches == 0 && b.key > 5) pushKey(false, b.key);
     }
     // ----- стик -----
+    void circle(CCPoint c, float r, ccColor4F fill, ccColor4F border) {
+        CCPoint v[40];
+        for (int i = 0; i < 40; i++) {
+            float a = i * 6.2831853f / 40;
+            v[i] = {c.x + r * std::cos(a), c.y + r * std::sin(a)};
+        }
+        m_stick->drawPolygon(v, 40, fill, 1.5f, border);
+    }
     void drawStick(CCPoint base, CCPoint knob) {
         m_stick->clear();
-        m_stick->drawDot(base, 50, {1, 1, 1, .15f});
-        m_stick->drawDot(knob, 22, {1, 1, 1, .4f});
+        circle(base, 50, {0, 0, 0, .35f}, {1, 1, 1, .6f});
+        circle(knob, 22, {.3f, .85f, .2f, .85f}, {1, 1, 1, .9f});
     }
     void setStickKeys(std::set<unsigned char> keys) {
         for (auto k : m_stickKeys) if (!keys.count(k)) pushKey(false, k);
@@ -275,6 +311,10 @@ public:
             if (setjmp(s_exitJump) != 0) return;
             doomgeneric_Create(3, argv);
             s_started = true;
+            auto writable = CCFileUtils::get()->getWritablePath();
+            std::string saveDir = writable.c_str();
+            if (!saveDir.empty() && saveDir.back() != '/' && saveDir.back() != '\\') saveDir += '/';
+            gddoom_set_save_dir(saveDir.c_str());
         }
         s_keys.clear();
         auto layer = new DoomLayer();
