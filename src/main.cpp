@@ -1,0 +1,248 @@
+#include <Geode/Geode.hpp>
+#include <Geode/modify/MenuLayer.hpp>
+#include <chrono>
+#include <csetjmp>
+#include <deque>
+
+extern "C" {
+#include <doomgeneric.h>
+#include <doomkeys.h>
+}
+
+using namespace geode::prelude;
+
+// ---------- платформа doomgeneric ----------
+static std::deque<std::pair<int, unsigned char>> s_keys;
+static std::jmp_buf s_exitJump;
+static bool s_started = false, s_dead = false;
+
+static void pushKey(bool down, unsigned char key) { s_keys.push_back({down, key}); }
+
+extern "C" {
+    void gddoom_exit(int code) {
+        log::error("Doom exit({})", code);
+        s_dead = true;
+        std::longjmp(s_exitJump, 1);
+    }
+    void DG_Init() {}
+    void DG_DrawFrame() {}
+    void DG_SetWindowTitle(const char*) {}
+    void DG_SleepMs(uint32_t ms) { std::this_thread::sleep_for(std::chrono::milliseconds(ms)); }
+    uint32_t DG_GetTicksMs() {
+        using namespace std::chrono;
+        static auto start = steady_clock::now();
+        return (uint32_t)duration_cast<milliseconds>(steady_clock::now() - start).count();
+    }
+    int DG_GetKey(int* pressed, unsigned char* key) {
+        if (s_keys.empty()) return 0;
+        *pressed = s_keys.front().first;
+        *key = s_keys.front().second;
+        s_keys.pop_front();
+        return 1;
+    }
+}
+
+// ---------- экран ----------
+struct Button { const char* text; unsigned char key; CCRect rect; int touches = 0; };
+
+class DoomLayer : public CCLayerColor {
+    CCTexture2D* m_tex = nullptr;
+    std::vector<uint32_t> m_pixels;
+    std::vector<Button> m_buttons;
+    std::map<int, int> m_touches; // id касания -> кнопка
+    int m_weapon = 1;
+
+    bool init() override {
+        if (!CCLayerColor::initWithColor({0, 0, 0, 255})) return false;
+        auto win = CCDirector::get()->getWinSize();
+        m_pixels.assign(DOOMGENERIC_RESX * DOOMGENERIC_RESY, 0xFF000000);
+
+        m_tex = new CCTexture2D();
+        m_tex->initWithData(m_pixels.data(), kCCTexture2DPixelFormat_RGBA8888,
+            DOOMGENERIC_RESX, DOOMGENERIC_RESY, {(float)DOOMGENERIC_RESX, (float)DOOMGENERIC_RESY});
+        auto screen = CCSprite::createWithTexture(m_tex);
+        m_tex->release();
+        // 4:3, как в оригинале
+        float h = win.height, w = h * 4.f / 3.f;
+        screen->setScaleX(w / screen->getContentWidth());
+        screen->setScaleY(h / screen->getContentHeight());
+        screen->setPosition(win / 2);
+        this->addChild(screen);
+
+        float W = win.width, H = win.height;
+        auto add = [&](const char* t, unsigned char k, float x, float y) {
+            m_buttons.push_back({t, k, {x - 23, y - 23, 46, 46}});
+            auto bg = CCLayerColor::create({255, 255, 255, 45}, 46, 46);
+            bg->setPosition({x - 23, y - 23});
+            this->addChild(bg);
+            auto label = CCLabelBMFont::create(t, "bigFont.fnt");
+            label->limitLabelWidth(40.f, .5f, .1f);
+            label->setPosition({x, y});
+            this->addChild(label);
+        };
+        add("UP", KEY_UPARROW, 80, 130);
+        add("DOWN", KEY_DOWNARROW, 80, 34);
+        add("<", KEY_LEFTARROW, 32, 82);
+        add(">", KEY_RIGHTARROW, 128, 82);
+        add("SL", KEY_STRAFE_L, 32, 150);
+        add("SR", KEY_STRAFE_R, 128, 150);
+        add("FIRE", KEY_FIRE, W - 45, 80);
+        add("USE", KEY_USE, W - 100, 40);
+        add("WPN", 0, W - 45, 140);
+        add("OK", KEY_ENTER, W - 100, H - 30);
+        add("MENU", KEY_ESCAPE, W - 45, H - 30);
+        add("Y", 'y', W - 45, H - 85);
+        add("X", 1, 30, H - 30); // закрыть
+
+        this->setKeypadEnabled(true);
+        this->setKeyboardEnabled(true);
+        CCTouchDispatcher::get()->addTargetedDelegate(this, -500, true);
+        this->scheduleUpdate();
+        return true;
+    }
+
+    void onExit() override {
+        CCTouchDispatcher::get()->removeDelegate(this);
+        for (auto [id, i] : m_touches) release(i);
+        m_touches.clear();
+        CCLayerColor::onExit();
+    }
+
+    void update(float) override {
+        if (s_dead) return;
+        static uint32_t last = 0;
+        uint32_t now = DG_GetTicksMs();
+        if (now - last < 28) return; // ~35 тиков в секунду
+        last = now;
+        if (setjmp(s_exitJump) == 0) doomgeneric_Tick();
+        else return;
+
+        // Doom отдаёт XRGB (в памяти BGRX), OpenGL ждёт RGBA
+        for (size_t i = 0; i < m_pixels.size(); i++) {
+            uint32_t p = DG_ScreenBuffer[i];
+            m_pixels[i] = 0xFF000000 | (p & 0x00FF00) | ((p >> 16) & 0xFF) | ((p & 0xFF) << 16);
+        }
+        ccGLBindTexture2D(m_tex->getName());
+        glTexSubImage2D(GL_TEXTURE_2D, 0, 0, 0, DOOMGENERIC_RESX, DOOMGENERIC_RESY,
+            GL_RGBA, GL_UNSIGNED_BYTE, m_pixels.data());
+    }
+
+    // ----- касания -----
+    int hit(CCPoint p) {
+        for (int i = 0; i < (int)m_buttons.size(); i++)
+            if (m_buttons[i].rect.containsPoint(p)) return i;
+        return -1;
+    }
+    void press(int i) {
+        if (i < 0) return;
+        auto& b = m_buttons[i];
+        if (b.touches++ || b.key == 1) return;
+        if (b.key == 0) { // смена оружия клавишами 1..7
+            m_weapon = m_weapon % 7 + 1;
+            pushKey(true, '0' + m_weapon);
+            pushKey(false, '0' + m_weapon);
+        } else pushKey(true, b.key);
+    }
+    void release(int i) {
+        if (i < 0) return;
+        auto& b = m_buttons[i];
+        if (--b.touches == 0 && b.key > 1) pushKey(false, b.key);
+    }
+    bool ccTouchBegan(CCTouch* t, CCEvent*) override {
+        int i = hit(t->getLocation());
+        m_touches[t->getID()] = i;
+        press(i);
+        return true; // не пропускать касания в меню GD
+    }
+    void ccTouchMoved(CCTouch* t, CCEvent*) override {
+        int i = hit(t->getLocation()), old = m_touches[t->getID()];
+        if (i == old) return;
+        release(old);
+        press(i);
+        m_touches[t->getID()] = i;
+    }
+    void ccTouchEnded(CCTouch* t, CCEvent*) override {
+        int i = m_touches[t->getID()];
+        m_touches.erase(t->getID());
+        release(i);
+        if (i >= 0 && m_buttons[i].key == 1) this->removeFromParent();
+    }
+    void ccTouchCancelled(CCTouch* t, CCEvent* e) override {
+        release(m_touches[t->getID()]);
+        m_touches.erase(t->getID());
+    }
+
+    // ----- клавиатура (ПК) -----
+    static unsigned char mapKey(enumKeyCodes k) {
+        switch (k) {
+            case KEY_W: case KEY_Up: return KEY_UPARROW;
+            case KEY_S: case KEY_Down: return KEY_DOWNARROW;
+            case KEY_Left: return KEY_LEFTARROW;
+            case KEY_Right: return KEY_RIGHTARROW;
+            case KEY_A: return KEY_STRAFE_L;
+            case KEY_D: return KEY_STRAFE_R;
+            case KEY_Control: return KEY_FIRE;
+            case KEY_Space: case KEY_E: return KEY_USE;
+            case KEY_Enter: return KEY_ENTER;
+            case KEY_Y: return 'y';
+            case KEY_N: return 'n';
+            default: break;
+        }
+        if (k >= KEY_One && k <= KEY_Seven) return '1' + (k - KEY_One);
+        return 0;
+    }
+    void keyDown(enumKeyCodes k, double) override {
+        if (k == KEY_Escape) return pushKey(true, KEY_ESCAPE), pushKey(false, KEY_ESCAPE);
+        if (auto d = mapKey(k)) pushKey(true, d);
+    }
+    void keyUp(enumKeyCodes k, double) override {
+        if (auto d = mapKey(k)) pushKey(false, d);
+    }
+    void keyBackClicked() override { // Back на Android = меню Doom
+        #ifdef GEODE_IS_ANDROID
+        pushKey(true, KEY_ESCAPE);
+        pushKey(false, KEY_ESCAPE);
+        #endif
+    }
+
+public:
+    static void open() {
+        if (s_dead) {
+            FLAlertLayer::create("Doom", "Doom остановлен. Перезапустите игру.", "OK")->show();
+            return;
+        }
+        if (!s_started) {
+            auto wad = Mod::get()->getResourcesDir() / "doom1.wad";
+            if (!std::filesystem::exists(wad)) {
+                FLAlertLayer::create("Doom", "Нет doom1.wad в ресурсах мода", "OK")->show();
+                return;
+            }
+            static std::string path = geode::utils::string::pathToString(wad);
+            static char a0[] = "doom", a1[] = "-iwad";
+            static char* argv[] = {a0, a1, path.data(), nullptr};
+            if (setjmp(s_exitJump) != 0) return;
+            doomgeneric_Create(3, argv);
+            s_started = true;
+        }
+        s_keys.clear();
+        auto layer = new DoomLayer();
+        if (layer->init()) {
+            layer->autorelease();
+            CCScene::get()->addChild(layer, 1000);
+        } else delete layer;
+    }
+};
+
+class $modify(DoomMenuLayer, MenuLayer) {
+    bool init() {
+        if (!MenuLayer::init()) return false;
+        if (auto menu = this->getChildByID("bottom-menu")) {
+            auto btn = CCMenuItemExt::createSpriteExtra(
+                ButtonSprite::create("DOOM"), [](auto) { DoomLayer::open(); });
+            btn->setID("doom-button"_spr);
+            menu->addChild(btn);
+            menu->updateLayout();
+        }
+        return true;
+    }
+};
