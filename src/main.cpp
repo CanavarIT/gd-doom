@@ -14,8 +14,7 @@ extern "C" {
     void gddoom_turn(int dx);
     int gddoom_in_menu(void);
     void gddoom_set_save_dir(const char* dir);
-    int gddoom_save(void);
-    int gddoom_load(void);
+    void gddoom_name_save(void);
     int gddoom_weapon_key(int dir);
 }
 
@@ -112,8 +111,6 @@ class DoomLayer : public CCLayerColor {
         add("MENU", KEY_ESCAPE, W - 45, H - 30);
         add("Y", 'y', W - 45, H - 85);
         add("X", 1, 30, H - 30); // закрыть
-        add("SAVE", 4, 85, H - 30);
-        add("LOAD", 5, 140, H - 30);
 
         m_stick = CCDrawNode::create();
         m_stick->setBlendFunc({GL_SRC_ALPHA, GL_ONE_MINUS_SRC_ALPHA});
@@ -145,6 +142,7 @@ class DoomLayer : public CCLayerColor {
         uint32_t now = DG_GetTicksMs();
         if (now - last < 28) return; // ~35 тиков в секунду
         last = now;
+        gddoom_name_save();
         if (m_weaponHold && --m_weaponHold == 0) pushKey(false, m_weaponKey);
         if (int dx = (int)m_turn) { gddoom_turn(dx); m_turn -= dx; }
         if (setjmp(s_exitJump) == 0) doomgeneric_Tick();
@@ -176,24 +174,19 @@ class DoomLayer : public CCLayerColor {
             if (!m_weaponKey) return;
             pushKey(true, m_weaponKey);
             m_weaponHold = 3; // держим несколько тиков, иначе Doom не заметит
-        } else if (b.key == 4) {
-            if (!gddoom_save()) Notification::create("Сохранить можно только во время игры")->show();
-        } else if (b.key == 5) {
-            if (!gddoom_load()) Notification::create("Сохранения пока нет")->show();
-            else if (gddoom_in_menu()) { pushKey(true, KEY_ESCAPE); pushKey(false, KEY_ESCAPE); }
         } else pushKey(true, b.key);
     }
     void release(int i) {
         if (i < 0) return;
         auto& b = m_buttons[i];
-        if (--b.touches == 0 && b.key > 5) pushKey(false, b.key);
+        if (--b.touches == 0 && b.key > 3) pushKey(false, b.key);
     }
     // ----- стик -----
     void circle(CCPoint c, float r, ccColor4F fill, ccColor4F border) {
         CCPoint v[40];
         for (int i = 0; i < 40; i++) {
             float a = i * 6.2831853f / 40;
-            v[i] = {c.x + r * std::cos(a), c.y + r * std::sin(a)};
+            v[i] = CCPoint(c.x + r * std::cos(a), c.y + r * std::sin(a));
         }
         m_stick->drawPolygon(v, 40, fill, 1.5f, border);
     }

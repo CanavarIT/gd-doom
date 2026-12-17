@@ -4,8 +4,6 @@
 #include "sounds.h"
 #include "w_wad.h"
 #include "z_zone.h"
-#include "g_game.h"
-#include "p_saveg.h"
 #include <stdio.h>
 #include <string.h>
 #include <stdlib.h>
@@ -45,20 +43,14 @@ int gddoom_weapon_key(int dir) {
 }
 void gddoom_set_save_dir(const char* dir) { savegamedir = strdup(dir); }
 
-// быстрое сохранение и загрузка, слот 1
-int gddoom_save(void) {
-    if (gamestate != GS_LEVEL || !usergame || players[consoleplayer].playerstate != PST_LIVE)
-        return 0;
-    G_SaveGame(0, "QUICK SAVE");
-    return 1;
-}
-int gddoom_load(void) {
-    char* name = P_SaveGameFile(0);
-    FILE* f = fopen(name, "rb");
-    if (!f) return 0;
-    fclose(f);
-    G_LoadGame(name);
-    return 1;
+// пустому слоту даём имя сами: на телефоне нет клавиатуры
+extern int saveStringEnter;
+extern int saveSlot;
+extern char savegamestrings[10][24];
+
+void gddoom_name_save(void) {
+    if (saveStringEnter && !savegamestrings[saveSlot][0])
+        snprintf(savegamestrings[saveSlot], 24, "SAVE %d", saveSlot + 1);
 }
 int gddoom_in_menu(void) { return menuactive ? 1 : 0; }
 
